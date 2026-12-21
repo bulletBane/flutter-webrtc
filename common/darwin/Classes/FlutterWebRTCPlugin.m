@@ -119,6 +119,8 @@ void postEvent(FlutterEventSink _Nullable sink, id _Nullable event) {
   BOOL _speakerOnButPreferBluetooth;
   AVAudioSessionPort _preferredInput;
   AudioManager* _audioManager;
+  // Serial queue for -[RTCPeerConnection close]: see peerConnectionClose.
+  dispatch_queue_t _peerConnectionCloseQueue;
 #if TARGET_OS_IPHONE || TARGET_OS_OSX
   FlutterRTCVideoPlatformViewFactory *_platformViewFactory;
 #endif
@@ -248,6 +250,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 #pragma clang diagnostic pop
 
   self.peerConnections = [NSMutableDictionary new];
+  _peerConnectionCloseQueue =
+      dispatch_queue_create("com.cloudwebrtc.flutterwebrtc.peerConnectionClose",
+                            DISPATCH_QUEUE_SERIAL);
   self.localStreams = [NSMutableDictionary new];
   self.localTracks = [NSMutableDictionary new];
   self.renders = [NSMutableDictionary new];
@@ -901,7 +906,6 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 
     RTCPeerConnection* peerConnection = self.peerConnections[peerConnectionId];
     if (peerConnection) {
-      [peerConnection close];
       [self.peerConnections removeObjectForKey:peerConnectionId];
 
       // Clean up peerConnection's streams and tracks
@@ -916,6 +920,21 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
         // RTCPeerConnection and the latter will close the former.
       }
       [dataChannels removeAllObjects];
+
+      // -[RTCPeerConnection close] blocks its caller until the signaling and
+      // network threads have torn the connection down (up to over a second).
+      // On iOS the platform thread is also the UI thread, so the app froze
+      // while a call ended. The native close runs on a serial queue instead
+      // and Dart gets its result once it is done; the audio session is
+      // released after that, as before.
+      dispatch_async(_peerConnectionCloseQueue, ^{
+        [peerConnection close];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [self deactiveRtcAudioSession];
+          result(nil);
+        });
+      });
+      return;
     }
     [self deactiveRtcAudioSession];
     result(nil);
