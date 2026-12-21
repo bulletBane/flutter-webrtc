@@ -119,8 +119,6 @@ void postEvent(FlutterEventSink _Nullable sink, id _Nullable event) {
   BOOL _speakerOnButPreferBluetooth;
   AVAudioSessionPort _preferredInput;
   AudioManager* _audioManager;
-  // Serial queue for -[RTCPeerConnection close]: see peerConnectionClose.
-  dispatch_queue_t _peerConnectionCloseQueue;
 #if TARGET_OS_IPHONE || TARGET_OS_OSX
   FlutterRTCVideoPlatformViewFactory *_platformViewFactory;
 #endif
@@ -250,9 +248,6 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 #pragma clang diagnostic pop
 
   self.peerConnections = [NSMutableDictionary new];
-  _peerConnectionCloseQueue =
-      dispatch_queue_create("com.cloudwebrtc.flutterwebrtc.peerConnectionClose",
-                            DISPATCH_QUEUE_SERIAL);
   self.localStreams = [NSMutableDictionary new];
   self.localTracks = [NSMutableDictionary new];
   self.renders = [NSMutableDictionary new];
@@ -528,7 +523,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     NSString* peerConnectionId = argsMap[@"peerConnectionId"];
     RTCPeerConnection* peerConnection = self.peerConnections[peerConnectionId];
     if (peerConnection) {
-      [self peerConnectionCreateOffer:constraints peerConnection:peerConnection result:result];
+      [peerConnection flutterRunOperation:^(FlutterResult onMain) {
+        [self peerConnectionCreateOffer:constraints peerConnection:peerConnection result:onMain];
+      } result:result];
     } else {
       result([FlutterError
           errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
@@ -541,7 +538,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     NSString* peerConnectionId = argsMap[@"peerConnectionId"];
     RTCPeerConnection* peerConnection = self.peerConnections[peerConnectionId];
     if (peerConnection) {
-      [self peerConnectionCreateAnswer:constraints peerConnection:peerConnection result:result];
+      [peerConnection flutterRunOperation:^(FlutterResult onMain) {
+        [self peerConnectionCreateAnswer:constraints peerConnection:peerConnection result:onMain];
+      } result:result];
     } else {
       result([FlutterError
           errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
@@ -616,9 +615,11 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     RTCSessionDescription* description = [[RTCSessionDescription alloc] initWithType:sdpType
                                                                                  sdp:sdp];
     if (peerConnection) {
-      [self peerConnectionSetLocalDescription:description
-                               peerConnection:peerConnection
-                                       result:result];
+      [peerConnection flutterRunOperation:^(FlutterResult onMain) {
+        [self peerConnectionSetLocalDescription:description
+                                 peerConnection:peerConnection
+                                         result:onMain];
+      } result:result];
     } else {
       result([FlutterError
           errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
@@ -636,9 +637,11 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
                                                                                  sdp:sdp];
 
     if (peerConnection) {
-      [self peerConnectionSetRemoteDescription:description
-                                peerConnection:peerConnection
-                                        result:result];
+      [peerConnection flutterRunOperation:^(FlutterResult onMain) {
+        [self peerConnectionSetRemoteDescription:description
+                                  peerConnection:peerConnection
+                                          result:onMain];
+      } result:result];
     } else {
       result([FlutterError
           errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
@@ -697,7 +700,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     RTCPeerConnection* peerConnection = self.peerConnections[peerConnectionId];
 
     if (peerConnection) {
-      [self peerConnectionAddICECandidate:candidate peerConnection:peerConnection result:result];
+      [peerConnection flutterRunOperation:^(FlutterResult onMain) {
+        [self peerConnectionAddICECandidate:candidate peerConnection:peerConnection result:onMain];
+      } result:result];
     } else {
       result([FlutterError
           errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
@@ -924,16 +929,16 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
       // -[RTCPeerConnection close] blocks its caller until the signaling and
       // network threads have torn the connection down (up to over a second).
       // On iOS the platform thread is also the UI thread, so the app froze
-      // while a call ended. The native close runs on a serial queue instead
-      // and Dart gets its result once it is done; the audio session is
-      // released after that, as before.
-      dispatch_async(_peerConnectionCloseQueue, ^{
+      // while a call ended. The close runs on the connection's own queue,
+      // after the operations queued before it, and Dart gets its result once
+      // it is done; the audio session is released after that, as before.
+      [peerConnection flutterRunOperation:^(FlutterResult onMain) {
         [peerConnection close];
-        dispatch_async(dispatch_get_main_queue(), ^{
-          [self deactiveRtcAudioSession];
-          result(nil);
-        });
-      });
+        onMain(nil);
+      } result:^(id value) {
+        [self deactiveRtcAudioSession];
+        result(value);
+      }];
       return;
     }
     [self deactiveRtcAudioSession];
@@ -1240,13 +1245,17 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     NSString* peerConnectionId = argsMap[@"peerConnectionId"];
     RTCPeerConnection* peerConnection = self.peerConnections[peerConnectionId];
     if (peerConnection) {
-      RTCSessionDescription* sdp = peerConnection.localDescription;
-      if (nil == sdp) {
-        result(nil);
-      } else {
-        NSString* type = [RTCSessionDescription stringForType:sdp.type];
-        result(@{@"sdp" : sdp.sdp, @"type" : type});
-      }
+      // Reading the description blocks on the signaling thread too, and must
+      // see the effect of the set...Description calls queued before it.
+      [peerConnection flutterRunOperation:^(FlutterResult onMain) {
+        RTCSessionDescription* sdp = peerConnection.localDescription;
+        if (nil == sdp) {
+          onMain(nil);
+        } else {
+          NSString* type = [RTCSessionDescription stringForType:sdp.type];
+          onMain(@{@"sdp" : sdp.sdp, @"type" : type});
+        }
+      } result:result];
     } else {
       result([FlutterError
           errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
@@ -1258,13 +1267,17 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     NSString* peerConnectionId = argsMap[@"peerConnectionId"];
     RTCPeerConnection* peerConnection = self.peerConnections[peerConnectionId];
     if (peerConnection) {
-      RTCSessionDescription* sdp = peerConnection.remoteDescription;
-      if (nil == sdp) {
-        result(nil);
-      } else {
-        NSString* type = [RTCSessionDescription stringForType:sdp.type];
-        result(@{@"sdp" : sdp.sdp, @"type" : type});
-      }
+      // Reading the description blocks on the signaling thread too, and must
+      // see the effect of the set...Description calls queued before it.
+      [peerConnection flutterRunOperation:^(FlutterResult onMain) {
+        RTCSessionDescription* sdp = peerConnection.remoteDescription;
+        if (nil == sdp) {
+          onMain(nil);
+        } else {
+          NSString* type = [RTCSessionDescription stringForType:sdp.type];
+          onMain(@{@"sdp" : sdp.sdp, @"type" : type});
+        }
+      } result:result];
     } else {
       result([FlutterError
           errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
