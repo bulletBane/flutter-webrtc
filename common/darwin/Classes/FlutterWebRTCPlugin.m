@@ -715,13 +715,19 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     id trackId = argsMap[@"trackId"];
     RTCPeerConnection* peerConnection = self.peerConnections[peerConnectionId];
     if (peerConnection) {
-      if (trackId != nil && trackId != [NSNull null]) {
-        return [self peerConnectionGetStatsForTrackId:trackId
-                                       peerConnection:peerConnection
-                                               result:result];
-      } else {
-        return [self peerConnectionGetStats:peerConnection result:result];
-      }
+      // On the connection's queue like the other blocking calls: finding the
+      // track's sender or receiver reads peerConnection.senders/.receivers,
+      // which wait for the signaling thread (over 250 ms during a call, every
+      // time LiveKit polled its stats).
+      [peerConnection flutterRunOperation:^(FlutterResult onMain) {
+        if (trackId != nil && trackId != [NSNull null]) {
+          [self peerConnectionGetStatsForTrackId:trackId
+                                  peerConnection:peerConnection
+                                          result:onMain];
+        } else {
+          [self peerConnectionGetStats:peerConnection result:onMain];
+        }
+      } result:result];
     } else {
       result([FlutterError
           errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
